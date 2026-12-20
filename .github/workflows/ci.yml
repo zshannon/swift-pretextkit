@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (macOS & iOS build)
+    runs-on: macos-xl
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run debug tests
+        run: swift test
+
+      - name: Run release tests
+        run: swift test -c release
+
+      - name: Build for iOS Simulator
+        run: xcodebuild build -scheme PretextKit -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/xcode-derived-data
