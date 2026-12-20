@@ -56,6 +56,9 @@ struct PreparedCore: @unchecked Sendable {
     /// Legacy attributed / hand-built cores default to `false` to preserve attributed line-bounds semantics.
     let hangsPreservedWhitespace: Bool
 
+    /// Font size in points at which this core was prepared (`0` if unspecified).
+    let fontSize: Float
+
     init(
         widths: [Float],
         lineEndFitAdvances: [Float],
@@ -70,7 +73,8 @@ struct PreparedCore: @unchecked Sendable {
         spacedFlags: [Bool] = [],
         unbrokenBefore: [Bool] = [],
         hasSoftHyphen: Bool = false,
-        hangsPreservedWhitespace: Bool = false
+        hangsPreservedWhitespace: Bool = false,
+        fontSize: Float = 0
     ) {
         self.widths = widths
         self.lineEndFitAdvances = lineEndFitAdvances
@@ -87,6 +91,7 @@ struct PreparedCore: @unchecked Sendable {
         self.hasUnbroken = unbrokenBefore.contains(true)
         self.hasSoftHyphen = hasSoftHyphen
         self.hangsPreservedWhitespace = hangsPreservedWhitespace
+        self.fontSize = fontSize
     }
 
     /// The same core at another size: every width and advance multiplied by
@@ -109,7 +114,8 @@ struct PreparedCore: @unchecked Sendable {
             spacedFlags: spacedFlags,
             unbrokenBefore: unbrokenBefore,
             hasSoftHyphen: hasSoftHyphen,
-            hangsPreservedWhitespace: hangsPreservedWhitespace
+            hangsPreservedWhitespace: hangsPreservedWhitespace,
+            fontSize: fontSize * factor
         )
     }
 }
@@ -133,6 +139,9 @@ struct PreparedLineChunk: Sendable {
 /// Thread-safe and immutable after creation.
 public struct PreparedText: @unchecked Sendable {
     let core: PreparedCore
+
+    /// The font size in points at which this text was prepared.
+    public var fontSize: CGFloat { CGFloat(core.fontSize) }
 }
 
 /// Rich variant of `PreparedText` that also exposes segment text arrays
@@ -142,6 +151,9 @@ public struct PreparedTextWithSegments: @unchecked Sendable {
 
     /// The text of each segment, in order.
     public let segments: [String]
+
+    /// The font size in points at which this text was prepared.
+    public var fontSize: CGFloat { CGFloat(core.fontSize) }
 
     /// The break kind of each segment.
     public var kinds: [SegmentBreakKind] { core.kinds }

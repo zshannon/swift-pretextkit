@@ -243,7 +243,8 @@ func measureAnalysis(
         spacedFlags: builder.spacedFlags,
         unbrokenBefore: seg.unbrokenBefore,
         hasSoftHyphen: hasSoftHyphen,
-        hangsPreservedWhitespace: true
+        hangsPreservedWhitespace: true,
+        fontSize: Float(font.size)
     )
     return MeasurementResult(
         core: core,
