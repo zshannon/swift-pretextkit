@@ -1,27 +1,77 @@
 import Foundation
+import os
 
 // MARK: - Analysis Output Types
 
 /// The result of text analysis: normalized text, segments, and chunk boundaries.
 struct TextAnalysis {
-    let normalized: String
     let chunks: [AnalysisChunk]
+    let normalized: String
     let segmentation: MergedSegmentation
 }
 
 /// Hard-break chunk boundaries within the segment array.
 struct AnalysisChunk {
-    let startSegmentIndex: Int
-    let endSegmentIndex: Int
     let consumedEndSegmentIndex: Int
+    let endSegmentIndex: Int
+    let startSegmentIndex: Int
+
+    init(
+        startSegmentIndex: Int,
+        endSegmentIndex: Int,
+        consumedEndSegmentIndex: Int
+    ) {
+        self.startSegmentIndex = startSegmentIndex
+        self.endSegmentIndex = endSegmentIndex
+        self.consumedEndSegmentIndex = consumedEndSegmentIndex
+    }
+}
+
+/// Item boundary metadata for single-paragraph rich-inline analysis.
+struct ParagraphItemBoundaries {
+    /// Whether each item is atomic (represented as a single `U+FFFC` in the joined source).
+    let atomic: [Bool]
+    /// UTF-16 start offset of each item in the raw joined paragraph source.
+    let starts: [Int]
+}
+
+/// Result of single-paragraph rich-inline analysis: the full `TextAnalysis` plus
+/// a per-UTF-16-unit map from `analysis.normalized` back into the raw joined source.
+struct ParagraphTextAnalysis {
+    let analysis: TextAnalysis
+    let sourceOffsets: [Int]
 }
 
 /// The merged segmentation of analyzed text.
 struct MergedSegmentation {
-    var texts: [String]
+    var hasUnbroken: Bool
     var isWordLike: [Bool]
     var kinds: [SegmentBreakKind]
     var starts: [Int]
+    var texts: [String]
+    /// Whether there is NO line-break opportunity immediately before segment `i`.
+    var unbrokenBefore: [Bool]
+
+    init(
+        texts: [String],
+        isWordLike: [Bool],
+        kinds: [SegmentBreakKind],
+        starts: [Int],
+        unbrokenBefore: [Bool]? = nil,
+        hasUnbroken: Bool? = nil
+    ) {
+        self.texts = texts
+        self.isWordLike = isWordLike
+        self.kinds = kinds
+        self.starts = starts
+        if let unbrokenBefore {
+            self.unbrokenBefore = unbrokenBefore
+            self.hasUnbroken = hasUnbroken ?? unbrokenBefore.contains(true)
+        } else {
+            self.unbrokenBefore = [Bool](repeating: false, count: texts.count)
+            self.hasUnbroken = false
+        }
+    }
 
     var count: Int { texts.count }
 
@@ -31,6 +81,7 @@ struct MergedSegmentation {
     /// intermediate range allocation — mirrors the TS `.length = n` truncation.
     mutating func compact() {
         var write = 0
+        var anyUnbroken = false
         for read in 0..<texts.count {
             if texts[read].isEmpty { continue }
             if write != read {
@@ -38,6 +89,10 @@ struct MergedSegmentation {
                 isWordLike[write] = isWordLike[read]
                 kinds[write] = kinds[read]
                 starts[write] = starts[read]
+                unbrokenBefore[write] = unbrokenBefore[read]
+            }
+            if unbrokenBefore[write] {
+                anyUnbroken = true
             }
             write += 1
         }
@@ -47,15 +102,20 @@ struct MergedSegmentation {
             isWordLike.removeLast(excess)
             kinds.removeLast(excess)
             starts.removeLast(excess)
+            unbrokenBefore.removeLast(excess)
         }
+        hasUnbroken = anyUnbroken
     }
 }
 
 // MARK: - Whitespace Normalization
 
-/// Collapses whitespace runs to a single space and trims edges (CSS `white-space: normal`).
+/// Collapses ASCII whitespace runs (` `, `\t`, `\n`, `\r`, `\f`) to a single space
+/// and trims leading/trailing edges (CSS `white-space: normal`).
+///
+/// Preserves ZWSP (`\u{200B}`), non-breaking spaces (`\u{00A0}`, `\u{202F}`, `\u{2007}`),
+/// and Unicode line/paragraph separators (`\u{2028}`, `\u{2029}`).
 func normalizeWhitespaceNormal(_ text: String) -> String {
-    // Fast path: if no special whitespace, return as-is
     let needsNormalization = text.unicodeScalars.contains {
         $0 == "\t" || $0 == "\n" || $0 == "\r" || $0 == "\u{000C}"
     } || text.contains("  ") || text.hasPrefix(" ") || text.hasSuffix(" ")
@@ -66,7 +126,7 @@ func normalizeWhitespaceNormal(_ text: String) -> String {
     result.reserveCapacity(text.utf8.count)
     var lastWasSpace = true
     for scalar in text.unicodeScalars {
-        if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "\u{000C}" {
+        if isCollapsibleWhitespaceScalar(scalar) {
             if !lastWasSpace {
                 result.unicodeScalars.append(" ")
                 lastWasSpace = true
@@ -77,21 +137,21 @@ func normalizeWhitespaceNormal(_ text: String) -> String {
         }
     }
 
-    // Trim trailing space
     if result.hasSuffix(" ") {
         result.removeLast()
     }
     return result
 }
 
-/// Normalizes line endings for pre-wrap mode.
-///
-/// Single-pass scalar walk instead of three chained `replacingOccurrences`
-/// calls, which would allocate three intermediate strings.
+/// Normalizes line endings for `white-space: pre-wrap` mode:
+/// collapses `\r\n`, lone `\r`, and `\u{000C}` into `\n` in a single pass.
 func normalizeWhitespacePreWrap(_ text: String) -> String {
     var needsWork = false
     for s in text.unicodeScalars {
-        if s == "\r" || s == "\u{000C}" { needsWork = true; break }
+        if s == "\r" || s == "\u{000C}" {
+            needsWork = true
+            break
+        }
     }
     guard needsWork else { return text }
 
@@ -99,7 +159,10 @@ func normalizeWhitespacePreWrap(_ text: String) -> String {
     result.reserveCapacity(text.utf8.count)
     var prev: Unicode.Scalar?
     for s in text.unicodeScalars {
-        if s == "\n" && prev == "\r" { prev = s; continue } // skip \n after \r
+        if s == "\n" && prev == "\r" {
+            prev = s
+            continue
+        }
         if s == "\r" || s == "\u{000C}" {
             result.unicodeScalars.append("\n")
         } else {
@@ -112,216 +175,173 @@ func normalizeWhitespacePreWrap(_ text: String) -> String {
 
 // MARK: - Shared Locale State
 
-private var _segmenterLocale: Locale?
-private let _localeLock = NSLock()
+private let analysisLocale = OSAllocatedUnfairLock<Locale?>(initialState: nil)
 
 func setAnalysisLocale(_ locale: Locale?) {
-    _localeLock.lock()
-    _segmenterLocale = locale
-    _localeLock.unlock()
+    analysisLocale.withLock { $0 = locale }
 }
 
 func getAnalysisLocale() -> Locale? {
-    _localeLock.lock()
-    defer { _localeLock.unlock() }
-    return _segmenterLocale
+    analysisLocale.withLock { $0 }
 }
 
-// MARK: - Main Analysis Entry Point
+// MARK: - Main Analysis Entry Points
 
-/// Analyzes text: normalizes whitespace, segments, applies merge rules,
-/// classifies segments, and compiles chunk boundaries.
+/// Analyzes text: normalizes whitespace, runs the direct UAX #14 / WebKit-CoreText
+/// line-break scanner, segments at break opportunities, and compiles hard-break chunks.
 func analyzeText(
     _ text: String,
-    whiteSpace: WhiteSpaceMode = .normal
+    whiteSpace: WhiteSpaceMode = .normal,
+    wordBreak: WordBreakMode = .normal
 ) -> TextAnalysis {
     let normalized: String
     switch whiteSpace {
-    case .preWrap:
-        normalized = normalizeWhitespacePreWrap(text)
     case .normal:
         normalized = normalizeWhitespaceNormal(text)
+    case .preWrap:
+        normalized = normalizeWhitespacePreWrap(text)
     }
 
     guard !normalized.isEmpty else {
         return TextAnalysis(
-            normalized: normalized,
             chunks: [],
+            normalized: normalized,
             segmentation: MergedSegmentation(texts: [], isWordLike: [], kinds: [], starts: [])
         )
     }
 
-    let segmentation = buildMergedSegmentation(normalized, whiteSpace: whiteSpace)
+    let segmentation = buildMergedSegmentation(normalized, whiteSpace: whiteSpace, wordBreak: wordBreak)
     let chunks = compileAnalysisChunks(segmentation, whiteSpace: whiteSpace)
 
     return TextAnalysis(
-        normalized: normalized,
         chunks: chunks,
+        normalized: normalized,
         segmentation: segmentation
+    )
+}
+
+/// Analyzes text without normalizing whitespace, preserving exact 1:1 UTF-16 offsets
+/// into the caller's source string.
+func analyzeTextAsIs(
+    _ text: String,
+    whiteSpace: WhiteSpaceMode = .preWrap,
+    wordBreak: WordBreakMode = .normal
+) -> TextAnalysis {
+    guard !text.isEmpty else {
+        return TextAnalysis(
+            chunks: [],
+            normalized: text,
+            segmentation: MergedSegmentation(texts: [], isWordLike: [], kinds: [], starts: [])
+        )
+    }
+
+    let segmentation = buildMergedSegmentation(text, whiteSpace: whiteSpace, wordBreak: wordBreak)
+    let chunks = compileAnalysisChunks(segmentation, whiteSpace: whiteSpace)
+
+    return TextAnalysis(
+        chunks: chunks,
+        normalized: text,
+        segmentation: segmentation
+    )
+}
+
+/// Runs single-paragraph analysis on joined rich-inline item text, forcing a segment
+/// boundary at every item start while preserving exact cross-item break rules and
+/// atomic-item breakability on both sides.
+func analyzeParagraph(
+    _ text: String,
+    boundaries: ParagraphItemBoundaries,
+    whiteSpace: WhiteSpaceMode = .normal,
+    wordBreak: WordBreakMode = .normal
+) -> ParagraphTextAnalysis {
+    let normalized: String
+    switch whiteSpace {
+    case .normal:
+        normalized = normalizeWhitespaceNormal(text)
+    case .preWrap:
+        normalized = normalizeWhitespacePreWrap(text)
+    }
+
+    guard !normalized.isEmpty else {
+        let empty = TextAnalysis(
+            chunks: [],
+            normalized: normalized,
+            segmentation: MergedSegmentation(texts: [], isWordLike: [], kinds: [], starts: [])
+        )
+        return ParagraphTextAnalysis(analysis: empty, sourceOffsets: [])
+    }
+
+    let locale = getAnalysisLocale()
+    var breaks = computeLineBreaks(
+        normalized,
+        locale: locale,
+        whiteSpace: whiteSpace,
+        wordBreak: wordBreak
+    )
+    let sourceOffsets = markParagraphItemStarts(
+        boundaries: boundaries,
+        breaks: &breaks,
+        normalized: normalized,
+        source: text,
+        whiteSpace: whiteSpace
+    )
+    let segmentation = segmentAtLineBreaks(normalized, breaks: breaks, whiteSpace: whiteSpace)
+    let chunks = compileAnalysisChunks(segmentation, whiteSpace: whiteSpace)
+
+    return ParagraphTextAnalysis(
+        analysis: TextAnalysis(
+            chunks: chunks,
+            normalized: normalized,
+            segmentation: segmentation
+        ),
+        sourceOffsets: sourceOffsets
     )
 }
 
 // MARK: - Build Merged Segmentation
 
-/// Main segmentation pipeline: word segment → classify → merge rules.
-/// Internal rather than private: the attributed prepare runs it on an
-/// un-normalised string so segment offsets map onto the caller's text.
+/// Main segmentation pipeline: UAX #14 line-break scan → segment construction.
+/// Internal rather than private: `AttributedPrepare` runs it on an un-normalized string
+/// so segment offsets map directly onto the caller's text.
 func buildMergedSegmentation(
     _ normalized: String,
-    whiteSpace: WhiteSpaceMode
+    whiteSpace: WhiteSpaceMode,
+    wordBreak: WordBreakMode = .normal
 ) -> MergedSegmentation {
+    guard !normalized.isEmpty else {
+        return MergedSegmentation(texts: [], isWordLike: [], kinds: [], starts: [])
+    }
     let locale = getAnalysisLocale()
-    let wordSegments = segmentWords(normalized, locale: locale)
-
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
-
-    let estimatedCapacity = wordSegments.count * 2
-    texts.reserveCapacity(estimatedCapacity)
-    wordLikes.reserveCapacity(estimatedCapacity)
-    kinds.reserveCapacity(estimatedCapacity)
-    starts.reserveCapacity(estimatedCapacity)
-
-    for seg in wordSegments {
-        let pieces = splitSegmentByBreakKind(seg.text, isWordLike: seg.isWordLike, start: seg.utf16Start, whiteSpace: whiteSpace)
-
-        for piece in pieces {
-            let isText = piece.kind == .text
-            let count = texts.count
-
-            // CJK kinsoku-start: line-start-prohibited chars merge into preceding segment
-            if isText, count > 0, kinds[count - 1] == .text,
-               isCJKLineStartProhibitedSegment(piece.text),
-               isCJK(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = wordLikes[count - 1] || piece.isWordLike
-                continue
-            }
-
-            // Myanmar medial glue: merge across boundaries
-            if isText, count > 0, kinds[count - 1] == .text,
-               endsWithMyanmarMedialGlue(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = wordLikes[count - 1] || piece.isWordLike
-                continue
-            }
-
-            // Arabic no-space punctuation: Arabic text + punctuation + Arabic text
-            if isText, count > 0, kinds[count - 1] == .text,
-               piece.isWordLike,
-               containsArabicScript(piece.text),
-               endsWithArabicNoSpacePunctuation(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = true
-                continue
-            }
-
-            // Repeated single-char punctuation run
-            if isText, !piece.isWordLike, count > 0, kinds[count - 1] == .text,
-               piece.text.unicodeScalars.count == 1,
-               piece.text != "-", piece.text != "—",
-               isRepeatedSingleCharRun(texts[count - 1], char: piece.text) {
-                texts[count - 1] += piece.text
-                continue
-            }
-
-            // Left-sticky punctuation: trailing ".", ",", etc. merge with preceding word
-            if isText, !piece.isWordLike, count > 0, kinds[count - 1] == .text,
-               (isLeftStickyPunctuationSegment(piece.text) || (piece.text == "-" && wordLikes[count - 1])) {
-                texts[count - 1] += piece.text
-                continue
-            }
-
-            // Default: new segment
-            texts.append(piece.text)
-            wordLikes.append(piece.isWordLike)
-            kinds.append(piece.kind)
-            starts.append(piece.start)
-        }
-    }
-
-    // Phase 2: Escaped quote attachment (backward pass)
-    for i in 1..<texts.count {
-        if kinds[i] == .text, !wordLikes[i],
-           isEscapedQuoteClusterSegment(texts[i]),
-           kinds[i - 1] == .text {
-            texts[i - 1] += texts[i]
-            wordLikes[i - 1] = wordLikes[i - 1] || wordLikes[i]
-            texts[i] = ""
-        }
-    }
-
-    // Phase 3: Forward-sticky cluster carry (reverse pass)
-    for i in stride(from: texts.count - 2, through: 0, by: -1) {
-        if kinds[i] == .text, !wordLikes[i], isForwardStickyClusterSegment(texts[i]) {
-            var j = i + 1
-            while j < texts.count && texts[j].isEmpty { j += 1 }
-            if j < texts.count, kinds[j] == .text {
-                texts[j] = texts[i] + texts[j]
-                starts[j] = starts[i]
-                texts[i] = ""
-            }
-        }
-    }
-
-    var seg = MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
-    seg.compact()
-
-    // Phase 4: Apply remaining merge rules in sequence
-    seg = mergeGlueConnectedTextRuns(seg)
-    seg = mergeUrlLikeRuns(seg)
-    seg = mergeUrlQueryRuns(seg)
-    seg = mergeNumericRuns(seg)
-    seg = splitHyphenatedNumericRuns(seg)
-    seg = mergeAsciiPunctuationChains(seg)
-    seg = carryTrailingForwardStickyAcrossCJKBoundary(seg)
-
-    // Phase 5: Split leading space+marks before Arabic text
-    for i in 0..<(seg.count - 1) {
-        guard let split = splitLeadingSpaceAndMarks(seg.texts[i]) else { continue }
-        if (seg.kinds[i] != .space && seg.kinds[i] != .preservedSpace) || seg.kinds[i + 1] != .text {
-            continue
-        }
-        if !containsArabicScript(seg.texts[i + 1]) { continue }
-
-        seg.texts[i] = split.space
-        seg.isWordLike[i] = false
-        seg.texts[i + 1] = split.marks + seg.texts[i + 1]
-        seg.starts[i + 1] = seg.starts[i] + split.space.utf16.count
-    }
-
-    return seg
+    let breaks = computeLineBreaks(
+        normalized,
+        locale: locale,
+        whiteSpace: whiteSpace,
+        wordBreak: wordBreak
+    )
+    return segmentAtLineBreaks(normalized, breaks: breaks, whiteSpace: whiteSpace)
 }
 
 // MARK: - Chunk Compilation
 
-private func compileAnalysisChunks(_ seg: MergedSegmentation, whiteSpace: WhiteSpaceMode) -> [AnalysisChunk] {
+/// Compiles hard-break chunk boundaries across both `.normal` and `.preWrap` modes.
+///
+/// Splits at every `.hardBreak` segment (`\n` in `.preWrap`, and `U+2028`/`U+2029` in any mode).
+func compileAnalysisChunks(
+    _ seg: MergedSegmentation,
+    whiteSpace: WhiteSpaceMode = .normal
+) -> [AnalysisChunk] {
     guard seg.count > 0 else { return [] }
 
-    // Normal mode: one chunk covering everything
-    if whiteSpace == .normal {
-        return [AnalysisChunk(
-            startSegmentIndex: 0,
-            endSegmentIndex: seg.count,
-            consumedEndSegmentIndex: seg.count
-        )]
-    }
-
-    // Pre-wrap mode: split at hard breaks
     var chunks: [AnalysisChunk] = []
     var chunkStart = 0
 
-    for i in 0..<seg.count {
-        if seg.kinds[i] == .hardBreak {
-            chunks.append(AnalysisChunk(
-                startSegmentIndex: chunkStart,
-                endSegmentIndex: i,
-                consumedEndSegmentIndex: i + 1
-            ))
-            chunkStart = i + 1
-        }
+    for i in 0..<seg.count where seg.kinds[i] == .hardBreak {
+        chunks.append(AnalysisChunk(
+            startSegmentIndex: chunkStart,
+            endSegmentIndex: i,
+            consumedEndSegmentIndex: i + 1
+        ))
+        chunkStart = i + 1
     }
 
     if chunkStart < seg.count {

@@ -332,7 +332,8 @@ struct LineBoundsTests {
         let source = NSAttributedString(
             string: words.joined(separator: " "), attributes: [fontKey: code])
         let text = prepareAttributed(source)
-        #expect(text.segmentCount > 2 * words.count - 1, "an identifier is several pieces")
+        #expect(text.segmentCount >= 2 * words.count - 1, "each identifier stays intact or splits into pieces")
+        #expect(text.segments.joined() == words.joined(separator: " "))
         Self.expectExact(text, at: [70, 100, 145, 150, 220, 290, 600], "identifiers")
     }
 

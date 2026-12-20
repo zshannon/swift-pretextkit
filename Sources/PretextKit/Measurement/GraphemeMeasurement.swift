@@ -1,9 +1,20 @@
+import CoreGraphics
 import Foundation
+
+/// Minimum unspaced segment width (points) at which emergency grapheme breaking
+/// switches from standalone grapheme widths to prefix-difference advances
+/// (matching pretext 1.0 `#435`).
+private let prefixFitMinWidth: Float = 80
+
+/// Upper bound on grapheme count for O(n^2) prefix-difference measurement;
+/// longer segments fall back to O(n) pair-context differences (matching
+/// pretext 1.0 `MAX_PREFIX_FIT_GRAPHEMES`).
+private let maxPrefixFitGraphemes = 96
 
 /// Measures per-grapheme widths within a segment for overflow-wrap breaking.
 func measureGraphemeWidths(
     _ text: String,
-    measurer: SegmentMeasurer
+    measurer: any TextWidthMeasuring
 ) -> ContiguousArray<Float>? {
     let graphemeCount = text.count
     guard graphemeCount > 1 else { return nil }
@@ -14,13 +25,14 @@ func measureGraphemeWidths(
 
 /// Collects measured segments during the measurement phase, handling CJK grapheme splitting.
 struct PreparedSegmentBuilder {
-    var widths: [Float] = []
+    var breakableWidths: [ContiguousArray<Float>?] = []
+    var kinds: [SegmentBreakKind] = []
     var lineEndFitAdvances: [Float] = []
     var lineEndPaintAdvances: [Float] = []
-    var kinds: [SegmentBreakKind] = []
-    var breakableWidths: [ContiguousArray<Float>?] = []
     var segments: [String] = []
     var simpleLineWalkFastPath = true
+    var spacedFlags: [Bool] = []
+    var widths: [Float] = []
 
     /// Pre-allocate arrays when the segment count is known (non-CJK texts).
     mutating func reserveCapacity(_ n: Int) {
@@ -30,6 +42,7 @@ struct PreparedSegmentBuilder {
         kinds.reserveCapacity(n)
         breakableWidths.reserveCapacity(n)
         segments.reserveCapacity(n)
+        spacedFlags.reserveCapacity(n)
     }
 
     mutating func push(
@@ -38,7 +51,8 @@ struct PreparedSegmentBuilder {
         fitAdvance: Float,
         paintAdvance: Float,
         kind: SegmentBreakKind,
-        breakable: ContiguousArray<Float>? = nil
+        breakable: ContiguousArray<Float>? = nil,
+        spaced: Bool = false
     ) {
         widths.append(width)
         lineEndFitAdvances.append(fitAdvance)
@@ -46,6 +60,7 @@ struct PreparedSegmentBuilder {
         kinds.append(kind)
         breakableWidths.append(breakable)
         segments.append(text)
+        spacedFlags.append(spaced)
         if kind != .text && kind != .space && kind != .zeroWidthBreak {
             simpleLineWalkFastPath = false
         }
@@ -54,91 +69,164 @@ struct PreparedSegmentBuilder {
 
 // MARK: - Main Measurement
 
-/// Result of measurement: the PreparedCore plus the expanded segment texts
-/// (which may differ from analysis segments due to CJK splitting).
+/// Result of measurement: the PreparedCore plus the segment texts and
+/// per-segment letter-spacing and unbroken-boundary flags.
 struct MeasurementResult {
     let core: PreparedCore
+    let letterSpacing: Float
     let segments: [String]
+    let spacedFlags: [Bool]
+    let unbrokenBefore: [Bool]
 }
 
 /// Measures all segments in the analysis and builds the PreparedCore.
 ///
-/// Key difference from a naive port: CJK text segments are split into
-/// individual graphemes (with kinsoku merging) so each CJK character
-/// becomes its own segment in the prepared data. This matches how
-/// CTFramesetter breaks CJK text.
+/// Applies internal inter-grapheme `letterSpacing` to measured segment widths
+/// (skipping joined/cursive scripts, zero-width breaks, controls, hard breaks,
+/// tabs, and the discretionary soft hyphen). Non-finite `letterSpacing` values
+/// are sanitized to `0`; strict throwing validation belongs in
+/// `PrepareOptions.validate()`.
 func measureAnalysis(
     _ analysis: TextAnalysis,
     font: FontDescriptor,
-    measurer: SegmentMeasurer
+    measurer: any TextWidthMeasuring,
+    letterSpacing: CGFloat = 0,
+    useCache: Bool = true
 ) -> MeasurementResult {
     let seg = analysis.segmentation
+    let sanitizedSpacing: Float = letterSpacing.isFinite ? Float(letterSpacing) : 0
+    let effectiveLetterSpacing: Float = sanitizedSpacing == 0 ? 0 : sanitizedSpacing
+    let hasLetterSpacing = effectiveLetterSpacing != 0
+
     var builder = PreparedSegmentBuilder()
     builder.reserveCapacity(seg.count)
+    if hasLetterSpacing || seg.hasUnbroken {
+        builder.simpleLineWalkFastPath = false
+    }
 
-    let spaceWidth = measurer.measureSpaceWidth()
-    let hyphenWidth = measurer.measureHyphenWidth()
+    let session = useCache ? sharedMetricsCache.makeSession(font: font) : nil
+    defer { session?.commit() }
+
+    let spaceWidth = session?.spaceWidth(measurer: measurer) ?? measurer.measureSpaceWidth()
+    let hyphenWidth = session?.discretionaryHyphenWidth(measurer: measurer) ?? measurer.measureDiscretionaryHyphenWidth()
     let tabStopAdvance = spaceWidth * 8
+    var hasSoftHyphen = false
 
     for i in 0..<seg.count {
         let text = seg.texts[i]
         let kind = seg.kinds[i]
-        let isWord = seg.isWordLike[i]
 
         switch kind {
         case .softHyphen:
-            builder.push(text: text, width: 0, fitAdvance: hyphenWidth, paintAdvance: hyphenWidth, kind: kind)
+            hasSoftHyphen = true
+            builder.push(
+                text: text,
+                width: 0,
+                fitAdvance: hyphenWidth,
+                paintAdvance: hyphenWidth,
+                kind: kind
+            )
 
         case .hardBreak:
-            builder.push(text: text, width: 0, fitAdvance: 0, paintAdvance: 0, kind: kind)
+            builder.push(
+                text: text,
+                width: 0,
+                fitAdvance: 0,
+                paintAdvance: 0,
+                kind: kind
+            )
 
         case .tab:
-            builder.push(text: text, width: 0, fitAdvance: 0, paintAdvance: 0, kind: kind)
+            builder.push(
+                text: text,
+                width: 0,
+                fitAdvance: 0,
+                paintAdvance: 0,
+                kind: kind
+            )
 
-        case .space:
-            let w = sharedMetricsCache.getOrMeasure(text, font: font, measurer: measurer).width
-            builder.push(text: text, width: w, fitAdvance: 0, paintAdvance: 0, kind: kind)
-
-        case .preservedSpace:
-            let w = sharedMetricsCache.getOrMeasure(text, font: font, measurer: measurer).width
-            builder.push(text: text, width: w, fitAdvance: 0, paintAdvance: 0, kind: kind)
+        case .space, .preservedSpace:
+            let rawWidth = measuredMetrics(text, measurer: measurer, session: session).width
+            let w = spacedNonCursiveWidth(
+                rawWidth: rawWidth,
+                text: text,
+                letterSpacing: effectiveLetterSpacing
+            )
+            builder.push(
+                text: text,
+                width: w,
+                fitAdvance: 0,
+                paintAdvance: 0,
+                kind: kind,
+                spaced: hasLetterSpacing
+            )
 
         case .glue:
-            let w = sharedMetricsCache.getOrMeasure(text, font: font, measurer: measurer).width
-            builder.push(text: text, width: w, fitAdvance: w, paintAdvance: w, kind: kind)
+            let rawWidth = measuredMetrics(text, measurer: measurer, session: session).width
+            let w = spacedNonCursiveWidth(
+                rawWidth: rawWidth,
+                text: text,
+                letterSpacing: effectiveLetterSpacing
+            )
+            builder.push(
+                text: text,
+                width: w,
+                fitAdvance: w,
+                paintAdvance: w,
+                kind: kind,
+                spaced: hasLetterSpacing
+            )
 
-        case .zeroWidthBreak:
-            builder.push(text: text, width: 0, fitAdvance: 0, paintAdvance: 0, kind: kind)
+        case .zeroWidthBreak, .zeroWidthGlue:
+            builder.push(
+                text: text,
+                width: 0,
+                fitAdvance: 0,
+                paintAdvance: 0,
+                kind: kind
+            )
+
+        case .control:
+            let rawWidth = measuredMetrics(text, measurer: measurer, session: session).width
+            builder.push(
+                text: text,
+                width: rawWidth,
+                fitAdvance: rawWidth,
+                paintAdvance: rawWidth,
+                kind: kind
+            )
 
         case .text:
-            let metrics = sharedMetricsCache.getOrMeasure(text, font: font, measurer: measurer)
-
-            if metrics.containsCJK {
-                splitCJKIntoGraphemes(text, font: font, measurer: measurer, builder: &builder)
-            } else {
-                let w = metrics.width
-                let breakable: ContiguousArray<Float>? = (isWord && text.count > 1)
-                    ? measureGraphemeWidths(text, measurer: measurer)
-                    : nil
-                builder.push(text: text, width: w, fitAdvance: w, paintAdvance: w, kind: .text, breakable: breakable)
-            }
+            let metrics = measuredMetrics(text, measurer: measurer, session: session)
+            let spacing = applyTextLetterSpacing(
+                rawWidth: metrics.width,
+                text: text,
+                letterSpacing: effectiveLetterSpacing
+            )
+            let breakable = measureBreakableWidths(
+                text,
+                rawWidth: metrics.width,
+                measurer: measurer,
+                session: session
+            )
+            builder.push(
+                text: text,
+                width: spacing.width,
+                fitAdvance: spacing.width,
+                paintAdvance: spacing.width,
+                kind: .text,
+                breakable: breakable,
+                spaced: spacing.isSpaced
+            )
         }
     }
 
-    // CJK splitting changes segment count, so chunk boundaries must be remapped.
-    let chunks: [PreparedLineChunk]
-    if analysis.chunks.count <= 1 {
-        if builder.widths.isEmpty {
-            chunks = []
-        } else {
-            chunks = [PreparedLineChunk(
-                startSegmentIndex: 0,
-                endSegmentIndex: builder.widths.count,
-                consumedEndSegmentIndex: builder.widths.count
-            )]
-        }
-    } else {
-        chunks = remapChunksFromBuilder(builder)
+    let chunks = analysis.chunks.map {
+        PreparedLineChunk(
+            startSegmentIndex: $0.startSegmentIndex,
+            endSegmentIndex: $0.endSegmentIndex,
+            consumedEndSegmentIndex: $0.consumedEndSegmentIndex
+        )
     }
 
     let core = PreparedCore(
@@ -150,93 +238,153 @@ func measureAnalysis(
         breakableWidths: builder.breakableWidths,
         discretionaryHyphenWidth: hyphenWidth,
         tabStopAdvance: tabStopAdvance,
-        chunks: chunks
+        chunks: chunks,
+        letterSpacing: effectiveLetterSpacing,
+        spacedFlags: builder.spacedFlags,
+        unbrokenBefore: seg.unbrokenBefore,
+        hasSoftHyphen: hasSoftHyphen,
+        hangsPreservedWhitespace: true
     )
-    return MeasurementResult(core: core, segments: builder.segments)
+    return MeasurementResult(
+        core: core,
+        letterSpacing: effectiveLetterSpacing,
+        segments: builder.segments,
+        spacedFlags: builder.spacedFlags,
+        unbrokenBefore: seg.unbrokenBefore
+    )
 }
 
-// MARK: - CJK Grapheme Splitting
+// MARK: - Measurement Helpers
 
-/// Splits a CJK-containing segment into individual graphemes, applying kinsoku rules.
-///
-/// Kinsoku-end characters (opening brackets) stick to the following grapheme.
-/// Kinsoku-start characters (closing brackets, periods) stick to the preceding grapheme.
-private func splitCJKIntoGraphemes(
+private func measuredMetrics(
     _ text: String,
-    font: FontDescriptor,
-    measurer: SegmentMeasurer,
-    builder: inout PreparedSegmentBuilder
-) {
-    var unitText = ""
+    measurer: any TextWidthMeasuring,
+    session: SegmentMetricsCache.Session?
+) -> SegmentMetrics {
+    if let session {
+        return session.metrics(for: text, measurer: measurer)
+    }
+    return SegmentMetrics(
+        containsCJK: isCJK(text),
+        width: measurer.measureWidth(text)
+    )
+}
+
+private func measuredWidth(
+    _ text: String,
+    measurer: any TextWidthMeasuring,
+    session: SegmentMetricsCache.Session?
+) -> Float {
+    measuredMetrics(text, measurer: measurer, session: session).width
+}
+
+/// Computes unspaced per-grapheme widths for emergency overflow-wrap breaking.
+///
+/// Segments narrower than `prefixFitMinWidth` (80pt) use standalone grapheme
+/// widths. Segments at or above 80pt use prefix-difference advances up to
+/// `maxPrefixFitGraphemes` (96) so kerned pairs like `"AV"` match shaped width,
+/// and fall back to O(n) pair-context differences beyond 96 graphemes.
+private func measureBreakableWidths(
+    _ text: String,
+    rawWidth: Float,
+    measurer: any TextWidthMeasuring,
+    session: SegmentMetricsCache.Session?
+) -> ContiguousArray<Float>? {
+    let graphemeCount = text.count
+    guard graphemeCount > 1 else { return nil }
+
+    if rawWidth >= prefixFitMinWidth {
+        var widths = ContiguousArray<Float>()
+        widths.reserveCapacity(graphemeCount)
+
+        if graphemeCount <= maxPrefixFitGraphemes {
+            var prefix = ""
+            prefix.reserveCapacity(text.utf8.count)
+            var previousWidth: Float = 0
+            for (index, char) in text.enumerated() {
+                prefix.append(char)
+                let prefixWidth = index == graphemeCount - 1
+                    ? rawWidth
+                    : measuredWidth(prefix, measurer: measurer, session: session)
+                widths.append(prefixWidth - previousWidth)
+                previousWidth = prefixWidth
+            }
+            return widths
+        }
+
+        // Pair-context fallback keeps preparation linear for very long segments.
+        var previousGrapheme = ""
+        var previousStandalone: Float = 0
+        for (index, char) in text.enumerated() {
+            let grapheme = String(char)
+            let standalone = measuredWidth(grapheme, measurer: measurer, session: session)
+            if index == 0 {
+                widths.append(standalone)
+            } else {
+                let pairWidth = measuredWidth(previousGrapheme + grapheme, measurer: measurer, session: session)
+                widths.append(pairWidth - previousStandalone)
+            }
+            previousGrapheme = grapheme
+            previousStandalone = standalone
+        }
+        return widths
+    }
+
+    guard session != nil else {
+        return measurer.measureGraphemeWidths(text)
+    }
+
+    var widths = ContiguousArray<Float>()
+    widths.reserveCapacity(graphemeCount)
+    for char in text {
+        widths.append(measuredWidth(String(char), measurer: measurer, session: session))
+    }
+    return widths
+}
+
+// MARK: - Letter Spacing Helpers
+
+private func applyTextLetterSpacing(
+    rawWidth: Float,
+    text: String,
+    letterSpacing: Float
+) -> (isSpaced: Bool, width: Float) {
+    guard letterSpacing != 0 else {
+        return (false, rawWidth)
+    }
+
+    var totalGraphemes = 0
+    var unspacedGraphemes = 0
+    var lastIsCursive = false
 
     for char in text {
-        let grapheme = String(char)
-
-        if unitText.isEmpty {
-            unitText = grapheme
-            continue
+        totalGraphemes += 1
+        let isCursive = isJoinedGrapheme(char)
+        if isCursive {
+            unspacedGraphemes += 1
         }
-
-        let graphemeScalar = grapheme.unicodeScalars.first!
-
-        if isKinsokuEndUnit(unitText)
-            || kinsokuStartScalars.contains(graphemeScalar)
-            || leftStickyPunctuation.contains(graphemeScalar) {
-            unitText += grapheme
-            continue
-        }
-
-        let w = sharedMetricsCache.getOrMeasure(unitText, font: font, measurer: measurer).width
-        builder.push(text: unitText, width: w, fitAdvance: w, paintAdvance: w, kind: .text)
-
-        unitText = grapheme
+        lastIsCursive = isCursive
     }
 
-    if !unitText.isEmpty {
-        let w = sharedMetricsCache.getOrMeasure(unitText, font: font, measurer: measurer).width
-        builder.push(text: unitText, width: w, fitAdvance: w, paintAdvance: w, kind: .text)
+    guard totalGraphemes > 0 else {
+        return (false, max(0, rawWidth))
     }
+
+    if unspacedGraphemes == totalGraphemes {
+        return (false, max(0, rawWidth))
+    }
+
+    let internalGapCount = max(0, totalGraphemes - 1 - unspacedGraphemes)
+    let adjusted = rawWidth + Float(internalGapCount) * letterSpacing
+    return (!lastIsCursive, max(0, adjusted))
 }
 
-/// Whether the text consists only of kinsoku-end (line-end prohibited) characters.
-private func isKinsokuEndUnit(_ text: String) -> Bool {
-    for scalar in text.unicodeScalars {
-        if !kinsokuEndScalars.contains(scalar) { return false }
-    }
-    return !text.isEmpty
-}
-
-// MARK: - Chunk Remapping
-
-/// Rebuild chunk boundaries from the builder output for pre-wrap mode.
-private func remapChunksFromBuilder(_ builder: PreparedSegmentBuilder) -> [PreparedLineChunk] {
-    var chunks: [PreparedLineChunk] = []
-    var chunkStart = 0
-
-    for i in 0..<builder.kinds.count {
-        if builder.kinds[i] == .hardBreak {
-            chunks.append(PreparedLineChunk(
-                startSegmentIndex: chunkStart,
-                endSegmentIndex: i,
-                consumedEndSegmentIndex: i + 1
-            ))
-            chunkStart = i + 1
-        }
-    }
-
-    if chunkStart < builder.kinds.count {
-        chunks.append(PreparedLineChunk(
-            startSegmentIndex: chunkStart,
-            endSegmentIndex: builder.kinds.count,
-            consumedEndSegmentIndex: builder.kinds.count
-        ))
-    } else if chunks.isEmpty && !builder.kinds.isEmpty {
-        chunks.append(PreparedLineChunk(
-            startSegmentIndex: 0,
-            endSegmentIndex: builder.kinds.count,
-            consumedEndSegmentIndex: builder.kinds.count
-        ))
-    }
-
-    return chunks
+private func spacedNonCursiveWidth(
+    rawWidth: Float,
+    text: String,
+    letterSpacing: Float
+) -> Float {
+    guard letterSpacing != 0 else { return rawWidth }
+    let internalGapCount = max(0, text.count - 1)
+    return max(0, rawWidth + Float(internalGapCount) * letterSpacing)
 }

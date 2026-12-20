@@ -37,9 +37,61 @@ struct PreparedCore: @unchecked Sendable {
     /// Pre-wrap text with `\n` characters splits into multiple chunks.
     let chunks: [PreparedLineChunk]
 
+    /// Extra advance between rendered graphemes on the same line.
+    let letterSpacing: Float
+
+    /// Per-segment flag indicating whether the segment takes letter spacing after its graphemes.
+    let spacedFlags: [Bool]
+
+    /// Per-segment flag indicating there is no break opportunity immediately before segment `i`.
+    let unbrokenBefore: [Bool]
+
+    /// Whether any segment in this core has `unbrokenBefore == true`.
+    let hasUnbroken: Bool
+
+    /// Whether the prepared text contains any soft hyphen (enables soft-hyphen overflow backtracking).
+    let hasSoftHyphen: Bool
+
+    /// Whether preserved spaces and tabs hang per CSS Text 3 §4.1.2 / §8.2 (Pretext 1.0 plain-text mode).
+    /// Legacy attributed / hand-built cores default to `false` to preserve attributed line-bounds semantics.
+    let hangsPreservedWhitespace: Bool
+
+    init(
+        widths: [Float],
+        lineEndFitAdvances: [Float],
+        lineEndPaintAdvances: [Float],
+        kinds: [SegmentBreakKind],
+        simpleLineWalkFastPath: Bool,
+        breakableWidths: [ContiguousArray<Float>?],
+        discretionaryHyphenWidth: Float,
+        tabStopAdvance: Float,
+        chunks: [PreparedLineChunk],
+        letterSpacing: Float = 0,
+        spacedFlags: [Bool] = [],
+        unbrokenBefore: [Bool] = [],
+        hasSoftHyphen: Bool = false,
+        hangsPreservedWhitespace: Bool = false
+    ) {
+        self.widths = widths
+        self.lineEndFitAdvances = lineEndFitAdvances
+        self.lineEndPaintAdvances = lineEndPaintAdvances
+        self.kinds = kinds
+        self.simpleLineWalkFastPath = simpleLineWalkFastPath
+        self.breakableWidths = breakableWidths
+        self.discretionaryHyphenWidth = discretionaryHyphenWidth
+        self.tabStopAdvance = tabStopAdvance
+        self.chunks = chunks
+        self.letterSpacing = letterSpacing
+        self.spacedFlags = spacedFlags
+        self.unbrokenBefore = unbrokenBefore
+        self.hasUnbroken = unbrokenBefore.contains(true)
+        self.hasSoftHyphen = hasSoftHyphen
+        self.hangsPreservedWhitespace = hangsPreservedWhitespace
+    }
+
     /// The same core at another size: every width and advance multiplied by
     /// `factor` — pure arithmetic, no measuring — for text whose fonts scale
-    /// uniformly. Kinds, chunks, and the fast-path flag are unchanged.
+    /// uniformly. Kinds, chunks, and flags are unchanged.
     func scaled(by factor: Float) -> PreparedCore {
         PreparedCore(
             widths: widths.map { $0 * factor },
@@ -52,7 +104,12 @@ struct PreparedCore: @unchecked Sendable {
             },
             discretionaryHyphenWidth: discretionaryHyphenWidth * factor,
             tabStopAdvance: tabStopAdvance * factor,
-            chunks: chunks
+            chunks: chunks,
+            letterSpacing: letterSpacing * factor,
+            spacedFlags: spacedFlags,
+            unbrokenBefore: unbrokenBefore,
+            hasSoftHyphen: hasSoftHyphen,
+            hangsPreservedWhitespace: hangsPreservedWhitespace
         )
     }
 }
@@ -91,4 +148,18 @@ public struct PreparedTextWithSegments: @unchecked Sendable {
 
     /// The measured width of each segment.
     public var widths: [Float] { core.widths }
+}
+
+extension PreparedText {
+    /// Returns a scaled copy of this prepared text by multiplying all cached widths by `factor`.
+    public func scaled(by factor: CGFloat) -> PreparedText {
+        PreparedText(core: core.scaled(by: Float(factor)))
+    }
+}
+
+extension PreparedTextWithSegments {
+    /// Returns a scaled copy of this prepared text by multiplying all cached widths by `factor`.
+    public func scaled(by factor: CGFloat) -> PreparedTextWithSegments {
+        PreparedTextWithSegments(core: core.scaled(by: Float(factor)), segments: segments)
+    }
 }

@@ -226,7 +226,7 @@ func prepareAttributed(
                 kind: kind, ascent: metrics.ascent, descent: metrics.descent
             )
 
-        case .zeroWidthBreak:
+        case .zeroWidthBreak, .zeroWidthGlue, .control:
             builder.push(
                 text: segmentText, range: range, width: 0, fitAdvance: 0, paintAdvance: 0,
                 kind: kind, ascent: 0, descent: 0
@@ -312,7 +312,7 @@ public func layoutNextLine(
     maxWidth: CGFloat,
     tabStopAdvance: CGFloat? = nil
 ) -> LayoutLineRange? {
-    guard start.segmentIndex < prepared.segments.count else { return nil }
+    guard start.segmentIndex >= 0 && start.segmentIndex < prepared.segments.count else { return nil }
     var result: LayoutLineRange?
     walkSingleLine(
         prepared.core, segments: prepared.segments, start: start, maxWidth: Float(maxWidth),

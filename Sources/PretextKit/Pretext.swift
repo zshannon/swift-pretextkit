@@ -15,30 +15,88 @@ import Foundation
 /// - Parameters:
 ///   - text: The text to prepare.
 ///   - font: The font to measure with.
-///   - options: White-space mode and other options.
+///   - options: White-space mode, word-break mode, and letter spacing options.
 /// - Returns: An opaque handle for use with `layout()`.
 public func prepare(
     _ text: String,
     font: FontDescriptor,
     options: PrepareOptions = PrepareOptions()
 ) -> PreparedText {
-    let analysis = analyzeText(text, whiteSpace: options.whiteSpace)
+    let analysis = analyzeText(text, whiteSpace: options.whiteSpace, wordBreak: options.wordBreak)
     let measurer = SegmentMeasurer(font: font.font)
-    let result = measureAnalysis(analysis, font: font, measurer: measurer)
+    let result = measureAnalysis(
+        analysis,
+        font: font,
+        measurer: measurer,
+        letterSpacing: options.letterSpacing,
+        useCache: true
+    )
     return PreparedText(core: result.core)
 }
 
 /// Rich variant that also exposes segment text for custom rendering.
 ///
-/// Use with `layoutWithLines()`, `walkLineRanges()`, or `layoutNextLine()`.
+/// Use with `layoutWithLines()`, `walkLineRanges()`, `layoutNextLine()`, or `materializeLineRange()`.
 public func prepareWithSegments(
     _ text: String,
     font: FontDescriptor,
     options: PrepareOptions = PrepareOptions()
 ) -> PreparedTextWithSegments {
-    let analysis = analyzeText(text, whiteSpace: options.whiteSpace)
+    let analysis = analyzeText(text, whiteSpace: options.whiteSpace, wordBreak: options.wordBreak)
     let measurer = SegmentMeasurer(font: font.font)
-    let result = measureAnalysis(analysis, font: font, measurer: measurer)
+    let result = measureAnalysis(
+        analysis,
+        font: font,
+        measurer: measurer,
+        letterSpacing: options.letterSpacing,
+        useCache: true
+    )
+    return PreparedTextWithSegments(core: result.core, segments: result.segments)
+}
+
+/// Internal measurer-injection overload for deterministic testing.
+///
+/// Defaults `useCache` to `false` so deterministic test measurers do not collide
+/// with CoreText entries in `sharedMetricsCache` across parallel suites.
+func prepare(
+    _ text: String,
+    font: FontDescriptor,
+    options: PrepareOptions = PrepareOptions(),
+    useCache: Bool = false,
+    measurerFactory: (FontDescriptor) -> any TextWidthMeasuring
+) -> PreparedText {
+    let analysis = analyzeText(text, whiteSpace: options.whiteSpace, wordBreak: options.wordBreak)
+    let measurer = measurerFactory(font)
+    let result = measureAnalysis(
+        analysis,
+        font: font,
+        measurer: measurer,
+        letterSpacing: options.letterSpacing,
+        useCache: useCache
+    )
+    return PreparedText(core: result.core)
+}
+
+/// Internal measurer-injection overload for deterministic testing.
+///
+/// Defaults `useCache` to `false` so deterministic test measurers do not collide
+/// with CoreText entries in `sharedMetricsCache` across parallel suites.
+func prepareWithSegments(
+    _ text: String,
+    font: FontDescriptor,
+    options: PrepareOptions = PrepareOptions(),
+    useCache: Bool = false,
+    measurerFactory: (FontDescriptor) -> any TextWidthMeasuring
+) -> PreparedTextWithSegments {
+    let analysis = analyzeText(text, whiteSpace: options.whiteSpace, wordBreak: options.wordBreak)
+    let measurer = measurerFactory(font)
+    let result = measureAnalysis(
+        analysis,
+        font: font,
+        measurer: measurer,
+        letterSpacing: options.letterSpacing,
+        useCache: useCache
+    )
     return PreparedTextWithSegments(core: result.core, segments: result.segments)
 }
 
@@ -58,7 +116,7 @@ public func layout(
     maxWidth: CGFloat,
     lineHeight: CGFloat
 ) -> LayoutResult {
-    let lineCount = countPreparedLines(prepared.core, maxWidth: Float(maxWidth))
+    let lineCount = countPreparedLines(prepared.core, maxWidth: normalizeMaxWidth(maxWidth))
     return LayoutResult(lineCount: lineCount, height: CGFloat(lineCount) * lineHeight)
 }
 
@@ -68,7 +126,7 @@ public func layout(
     maxWidth: CGFloat,
     lineHeight: CGFloat
 ) -> LayoutResult {
-    let lineCount = countPreparedLines(prepared.core, maxWidth: Float(maxWidth))
+    let lineCount = countPreparedLines(prepared.core, maxWidth: normalizeMaxWidth(maxWidth))
     return LayoutResult(lineCount: lineCount, height: CGFloat(lineCount) * lineHeight)
 }
 
@@ -85,17 +143,20 @@ public func layoutWithLines(
 ) -> LayoutLinesResult {
     var lines: [LayoutLine] = []
 
-    walkPreparedLines(prepared.core, segments: prepared.segments, maxWidth: Float(maxWidth)) { internal_line in
+    walkPreparedLines(prepared.core, maxWidth: normalizeMaxWidth(maxWidth)) { internalLine in
         let text = materializeLineText(
             prepared.segments,
             core: prepared.core,
-            line: internal_line
+            startSegmentIndex: internalLine.startSegmentIndex,
+            startGraphemeIndex: internalLine.startGraphemeIndex,
+            endSegmentIndex: internalLine.endSegmentIndex,
+            endGraphemeIndex: internalLine.endGraphemeIndex
         )
         lines.append(LayoutLine(
             text: text,
-            width: CGFloat(internal_line.width),
-            start: LayoutCursor(segmentIndex: internal_line.startSegmentIndex, graphemeIndex: internal_line.startGraphemeIndex),
-            end: LayoutCursor(segmentIndex: internal_line.endSegmentIndex, graphemeIndex: internal_line.endGraphemeIndex)
+            width: CGFloat(max(0 as Float, internalLine.width)),
+            start: LayoutCursor(segmentIndex: internalLine.startSegmentIndex, graphemeIndex: internalLine.startGraphemeIndex),
+            end: LayoutCursor(segmentIndex: internalLine.endSegmentIndex, graphemeIndex: internalLine.endGraphemeIndex)
         ))
     }
 
@@ -111,50 +172,138 @@ public func layoutWithLines(
 /// - Returns: The total number of lines.
 @discardableResult
 public func walkLineRanges(
-    _ prepared: PreparedTextWithSegments,
+    _ prepared: PreparedText,
     maxWidth: CGFloat,
     onLine: (LayoutLineRange) -> Void
 ) -> Int {
     var lineCount = 0
-    walkPreparedLines(prepared.core, segments: prepared.segments, maxWidth: Float(maxWidth)) { internal_line in
+    walkPreparedLines(prepared.core, maxWidth: normalizeMaxWidth(maxWidth)) { internalLine in
         onLine(LayoutLineRange(
-            width: CGFloat(internal_line.width),
-            start: LayoutCursor(segmentIndex: internal_line.startSegmentIndex, graphemeIndex: internal_line.startGraphemeIndex),
-            end: LayoutCursor(segmentIndex: internal_line.endSegmentIndex, graphemeIndex: internal_line.endGraphemeIndex)
+            width: CGFloat(max(0 as Float, internalLine.width)),
+            start: LayoutCursor(segmentIndex: internalLine.startSegmentIndex, graphemeIndex: internalLine.startGraphemeIndex),
+            end: LayoutCursor(segmentIndex: internalLine.endSegmentIndex, graphemeIndex: internalLine.endGraphemeIndex)
         ))
         lineCount += 1
     }
     return lineCount
 }
 
-/// Steps one line at a time for variable-width flows.
+/// Walks lines without materializing text strings.
+///
+/// - Returns: The total number of lines.
+@discardableResult
+public func walkLineRanges(
+    _ prepared: PreparedTextWithSegments,
+    maxWidth: CGFloat,
+    onLine: (LayoutLineRange) -> Void
+) -> Int {
+    var lineCount = 0
+    walkPreparedLines(prepared.core, maxWidth: normalizeMaxWidth(maxWidth)) { internalLine in
+        onLine(LayoutLineRange(
+            width: CGFloat(max(0 as Float, internalLine.width)),
+            start: LayoutCursor(segmentIndex: internalLine.startSegmentIndex, graphemeIndex: internalLine.startGraphemeIndex),
+            end: LayoutCursor(segmentIndex: internalLine.endSegmentIndex, graphemeIndex: internalLine.endGraphemeIndex)
+        ))
+        lineCount += 1
+    }
+    return lineCount
+}
+
+/// Measures line count and maximum line width at `maxWidth` without materializing strings.
+public func measureLineStats(
+    _ prepared: PreparedText,
+    maxWidth: CGFloat
+) -> LineStats {
+    measurePreparedLineStats(prepared.core, maxWidth: normalizeMaxWidth(maxWidth))
+}
+
+/// Measures line count and maximum line width at `maxWidth` without materializing strings.
+public func measureLineStats(
+    _ prepared: PreparedTextWithSegments,
+    maxWidth: CGFloat
+) -> LineStats {
+    measurePreparedLineStats(prepared.core, maxWidth: normalizeMaxWidth(maxWidth))
+}
+
+/// Returns the natural unwrapped width of the prepared text.
+///
+/// Explicit hard breaks still split lines, so this returns the widest forced line.
+public func measureNaturalWidth(_ prepared: PreparedText) -> CGFloat {
+    measureLineStats(prepared, maxWidth: .infinity).maxLineWidth
+}
+
+/// Returns the natural unwrapped width of the prepared text.
+///
+/// Explicit hard breaks still split lines, so this returns the widest forced line.
+public func measureNaturalWidth(_ prepared: PreparedTextWithSegments) -> CGFloat {
+    measureLineStats(prepared, maxWidth: .infinity).maxLineWidth
+}
+
+/// Steps one line range at a time from `start` at `maxWidth`.
+public func layoutNextLineRange(
+    _ prepared: PreparedText,
+    maxWidth: CGFloat,
+    start: LayoutCursor = .start
+) -> LayoutLineRange? {
+    stepPreparedLineRange(prepared.core, maxWidth: normalizeMaxWidth(maxWidth), start: start)
+}
+
+/// Steps one line range at a time from `start` at `maxWidth`.
+public func layoutNextLineRange(
+    _ prepared: PreparedTextWithSegments,
+    maxWidth: CGFloat,
+    start: LayoutCursor = .start
+) -> LayoutLineRange? {
+    stepPreparedLineRange(prepared.core, maxWidth: normalizeMaxWidth(maxWidth), start: start)
+}
+
+/// Steps one materialized line at a time from `start` at `maxWidth`.
 ///
 /// Returns the next line starting from `start`, or `nil` if the text is exhausted.
 /// Chain the returned line's `end` cursor as the next `start` to iterate.
-///
-/// This enables text flowing around obstacles where each line may have a different width.
+public func layoutNextLine(
+    _ prepared: PreparedTextWithSegments,
+    maxWidth: CGFloat,
+    start: LayoutCursor = .start
+) -> LayoutLine? {
+    guard let range = stepPreparedLineRange(
+        prepared.core,
+        maxWidth: normalizeMaxWidth(maxWidth),
+        start: start
+    ) else {
+        return nil
+    }
+    return materializeLineRange(prepared, line: range)
+}
+
+/// Legacy parameter-order overload forwarding to `layoutNextLine(_:maxWidth:start:)`.
 public func layoutNextLine(
     _ prepared: PreparedTextWithSegments,
     start: LayoutCursor,
     maxWidth: CGFloat
 ) -> LayoutLine? {
-    let core = prepared.core
-    let segments = prepared.segments
-    let totalSegments = segments.count
+    layoutNextLine(prepared, maxWidth: maxWidth, start: start)
+}
 
-    guard start.segmentIndex < totalSegments else { return nil }
-
-    var result: LayoutLine?
-    walkSingleLine(core, segments: segments, start: start, maxWidth: Float(maxWidth)) { internal_line in
-        let text = materializeLineText(segments, core: core, line: internal_line)
-        result = LayoutLine(
-            text: text,
-            width: CGFloat(internal_line.width),
-            start: LayoutCursor(segmentIndex: internal_line.startSegmentIndex, graphemeIndex: internal_line.startGraphemeIndex),
-            end: LayoutCursor(segmentIndex: internal_line.endSegmentIndex, graphemeIndex: internal_line.endGraphemeIndex)
-        )
-    }
-    return result
+/// Materializes a `LayoutLine` with its text string from a `LayoutLineRange`.
+public func materializeLineRange(
+    _ prepared: PreparedTextWithSegments,
+    line: LayoutLineRange
+) -> LayoutLine {
+    let text = materializeLineText(
+        prepared.segments,
+        core: prepared.core,
+        startSegmentIndex: line.start.segmentIndex,
+        startGraphemeIndex: line.start.graphemeIndex,
+        endSegmentIndex: line.end.segmentIndex,
+        endGraphemeIndex: line.end.graphemeIndex
+    )
+    return LayoutLine(
+        text: text,
+        width: max(0, line.width),
+        start: line.start,
+        end: line.end
+    )
 }
 
 // MARK: - Cache Management
@@ -177,34 +326,64 @@ public func setLocale(_ locale: Locale?) {
 
 // MARK: - Internal Text Materialization
 
-/// Build the text string for a laid-out line from segments.
+/// Build the text string for a laid-out line range from segments.
+///
+/// Handles single-segment mid-grapheme slices, safely clamps stale or out-of-range
+/// cursors (including `Int.max`), skips invisible soft hyphens and hard breaks,
+/// and appends `"-"` only when the line ends on a chosen discretionary soft hyphen.
 private func materializeLineText(
     _ segments: [String],
     core: PreparedCore,
-    line: InternalLayoutLine
+    startSegmentIndex: Int,
+    startGraphemeIndex: Int,
+    endSegmentIndex: Int,
+    endGraphemeIndex: Int
 ) -> String {
+    let segmentCount = segments.count
+    guard segmentCount > 0 else { return "" }
+
+    let clampedStart = max(0, startSegmentIndex)
+    guard clampedStart < segmentCount else { return "" }
+
+    let clampedEnd = min(max(clampedStart, endSegmentIndex), segmentCount)
     var text = ""
 
-    for i in line.startSegmentIndex..<line.endSegmentIndex {
-        let segText = segments[i]
+    for i in clampedStart..<clampedEnd {
         let kind = core.kinds[i]
+        let segText = segments[i]
 
-        if kind == .space && i == line.endSegmentIndex - 1 { continue }
+        if kind == .softHyphen || kind == .hardBreak {
+            continue
+        }
+        if (kind == .zeroWidthGlue || kind == .zeroWidthBreak),
+           segText.unicodeScalars.first == "\u{00AD}"
+        {
+            continue
+        }
 
-        if i == line.startSegmentIndex && line.startGraphemeIndex > 0 {
+        if i == clampedStart && startGraphemeIndex > 0 {
             let graphemes = Array(segText)
-            text += graphemes[line.startGraphemeIndex...].map(String.init).joined()
-        } else if i == line.endSegmentIndex - 1 && line.endGraphemeIndex > 0 {
-            let graphemes = Array(segText)
-            let endIdx = min(line.endGraphemeIndex, graphemes.count)
-            text += graphemes[..<endIdx].map(String.init).joined()
-        } else if kind == .softHyphen {
-            if i == line.endSegmentIndex - 1 {
-                text += "-"
+            let lo = min(startGraphemeIndex, graphemes.count)
+            if lo < graphemes.count {
+                text += String(graphemes[lo...])
             }
         } else {
             text += segText
         }
+    }
+
+    if endGraphemeIndex > 0 && endSegmentIndex >= clampedStart && endSegmentIndex < segmentCount {
+        let segText = segments[endSegmentIndex]
+        let graphemes = Array(segText)
+        let lo = (clampedStart == endSegmentIndex) ? min(max(0, startGraphemeIndex), graphemes.count) : 0
+        let hi = min(endGraphemeIndex, graphemes.count)
+        if lo < hi {
+            text += String(graphemes[lo..<hi])
+        }
+    }
+
+    if isDiscretionaryLineEnd(core, endSegmentIndex: endSegmentIndex, endGraphemeIndex: endGraphemeIndex) {
+        text += "-"
     }
 
     return text
@@ -238,8 +417,25 @@ func walkSingleLine(
     tabStopAdvance: Float? = nil,
     onLine: (InternalLayoutLine) -> Void
 ) {
-    let totalSegments = segments.count
-    guard start.segmentIndex < totalSegments else { return }
+    walkSingleLine(
+        core,
+        segmentCount: segments.count,
+        start: start,
+        maxWidth: maxWidth,
+        tabStopAdvance: tabStopAdvance,
+        onLine: onLine
+    )
+}
+
+func walkSingleLine(
+    _ core: PreparedCore,
+    segmentCount totalSegments: Int,
+    start: LayoutCursor,
+    maxWidth: Float,
+    tabStopAdvance: Float? = nil,
+    onLine: (InternalLayoutLine) -> Void
+) {
+    guard start.segmentIndex >= 0 && start.segmentIndex < totalSegments else { return }
     let tabStop = tabStopAdvance ?? core.tabStopAdvance
 
     var lineW: Float = 0

@@ -156,6 +156,19 @@ public struct LineWidthBounds: Sendable, Equatable {
     }
 }
 
+// MARK: - Line Stats
+
+/// Summary statistics of a text layout at a given maximum width.
+public struct LineStats: Sendable, Equatable {
+    public let lineCount: Int
+    public let maxLineWidth: CGFloat
+
+    public init(lineCount: Int, maxLineWidth: CGFloat) {
+        self.lineCount = lineCount
+        self.maxLineWidth = maxLineWidth
+    }
+}
+
 // MARK: - Layout Lines Result
 
 /// Full result of `layoutWithLines()` — line count, height, and all lines.
