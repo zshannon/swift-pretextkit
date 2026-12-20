@@ -17,7 +17,7 @@ concurrency:
 jobs:
   test:
     name: Test (macOS & iOS build)
-    runs-on: macos-xl
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || 'macos-xl' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
